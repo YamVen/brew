@@ -101,6 +101,11 @@ module Homebrew
         "<NONE>"
       end
 
+      sig { returns(String) }
+      def mirror_docs_url
+        "https://docs.brew.sh/Tips-and-Tricks#use-a-caching-proxy-or-mirror-for-homebrew-and-data"
+      end
+
       sig { params(args: T.anything).void }
       def add_info(*args)
         ohai(*args) if @verbose
@@ -164,6 +169,7 @@ module Homebrew
         return if !Utils::Git.available? || !repository_path.git_repository?
 
         current_origin = repository_path.origin_url
+        last_commit_time = Time.parse(T.must(repository_path.last_commit_date))
 
         if current_origin.nil?
           <<~EOS
@@ -183,6 +189,34 @@ module Homebrew
             You can solve this by setting the origin remote:
               git -C "#{repository_path}" remote set-url origin #{Formatter.url(desired_origin)}
           EOS
+        elsif (Time.now - last_commit_time) > Homebrew::API::DEFAULT_API_STALE_SECONDS
+          # Right now there is a problem with `HOMEBREW_BREW_DEFAULT_GIT_REMOTE` as non-developers
+          # use the latest stable version instead of the latest commit.
+          # Need to think about this case
+          message = "Last commit in #{current_origin} was made on #{last_commit_time.strftime("%B %d %Y")}.\n"
+          message += if [
+            HOMEBREW_BREW_DEFAULT_GIT_REMOTE,
+            HOMEBREW_CORE_DEFAULT_GIT_REMOTE,
+            "https://github.com/Homebrew/homebrew-cask", # There's no `HOMEBREW_CASK_DEFAULT_GIT_REMOTE`
+          ].any? { |remote| current_origin.match?(remote) }
+            <<~EOS
+              Try to update Homebrew and repositories:
+                brew update
+
+              If it does not fix the problem, you might need to use a mirror:
+                #{Formatter.url(mirror_docs_url)}
+            EOS
+          else
+            <<~EOS
+              This might be caused by using mirrors for Homebrew repositories.
+              Check if the mirror you use is up to date.
+
+              See more info about mirrors:
+                #{Formatter.url(mirror_docs_url)}
+            EOS
+          end
+
+          message
         end
       end
 
@@ -206,6 +240,88 @@ module Homebrew
         return if tap_head != repo.head_ref
 
         message
+      end
+
+      sig { returns(T.nilable(String)) }
+      def check_outdated_api
+        return if EnvConfig.no_install_from_api?
+
+        missing_files = T.let(false, T::Boolean)
+        outdated_api = %w[
+          cask_tap_migrations.jws.json
+          cask.jws.json
+          formula_tap_migrations.jws.json
+          formula.jws.json
+        ].any? do |file_name|
+          file = Homebrew::API::HOMEBREW_CACHE_API/file_name
+
+          unless file.exist?
+            missing_files = true
+            next
+          end
+
+          (Time.new - file.mtime) > Homebrew::API::DEFAULT_API_STALE_SECONDS
+        end
+
+        return if [missing_files, outdated_api].none?
+
+        suggested_fix = if Homebrew::EnvConfig.api_domain == HOMEBREW_API_DEFAULT_DOMAIN
+          <<~EOS
+            Try to update Homebrew and its API:
+              brew update
+
+            If it does not fix the problem, you might need to use a mirror:
+              #{Formatter.url(mirror_docs_url)}
+          EOS
+        else
+          <<~EOS
+            This might be caused by using mirrors for Homebrew repositories.
+            Check if the mirror you use is up to date.
+
+            See more info about mirrors:
+              #{Formatter.url(mirror_docs_url)}
+          EOS
+        end
+
+        <<~EOS
+          Homebrew API files are #{missing_files ? "missing" : "out of date"}!
+
+          #{suggested_fix}
+        EOS
+      end
+
+      sig { returns(T.nilable(String)) }
+      def check_bad_mirrors
+        if Homebrew::EnvConfig.api_domain == HOMEBREW_API_DEFAULT_DOMAIN &&
+           Homebrew::EnvConfig.artifact_domain == HOMEBREW_BOTTLE_DEFAULT_DOMAIN &&
+           Homebrew::EnvConfig.brew_git_remote == HOMEBREW_BREW_DEFAULT_GIT_REMOTE
+          return
+        end
+
+        # These are popular mirrors with known problems
+        bad_mirrors = [
+          %r{^https?://mirrors\.aliyun\.com/homebrew/.+}, # Last update was in May 2025
+        ]
+        problems = []
+
+        {
+          Homebrew::EnvConfig.api_domain      => { type: "API", variable: "HOMEBREW_API_DOMAIN" },
+          Homebrew::EnvConfig.artifact_domain => { type: "artifacts", variable: "HOMEBREW_ARTIFACT_DOMAIN" },
+          Homebrew::EnvConfig.brew_git_remote => { type: "git remote", variable: "HOMEBREW_BREW_GIT_REMOTE" },
+        }.each do |url, info|
+          next if url.nil? # `Homebrew::EnvConfig.artifact_domain` is nilable
+
+          problems << <<~EOS if bad_mirrors.any? { |mirror| url.match?(mirror) }
+            Bad mirror for Homebrew #{info.fetch(:type)} detected:
+              #{Formatter.url(Homebrew::EnvConfig.api_domain)}
+
+            Change your `#{info.fetch(:variable)}` environment variable.
+          EOS
+        end
+
+        return if problems.blank?
+
+        problems.join("\n\n")
       end
 
       sig { returns(T.nilable(String)) }
